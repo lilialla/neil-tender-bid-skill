@@ -11,6 +11,7 @@ import sources
 import storage
 
 STATES = ("进行中", "待补件", "待决定", "待复核", "已交接", "已归并")
+UPSTREAM = {"控制表", "原文总账", "采购原件"}
 IGNORE = (".", "~$")
 INDEX = "chapters.json"
 
@@ -76,8 +77,8 @@ def checkpoint(args):
     if args.state in ("已交接", "已归并") and (not files or not (args.handover or "").strip()):
         raise ValueError("须绑定实际成果并写明接收或归并记录")
     work = current["work"]
-    if any(x["id"] in ("控制表", "原文总账") for x in drift(project, work)):
-        raise ValueError("上游已变化，先预览 bind；本次不能用旧版本确认进度")
+    if any(x["id"] in UPSTREAM for x in drift(project, work)):
+        raise ValueError("上游已变化，先核对原件及控制表并预览 bind；不能用旧版本确认进度")
     if args.id in work.get("recheck", []):
         if not (args.decision or "").strip():
             raise ValueError("该分项有上游变更，用 --decision 记录核对结果再登记")
@@ -240,7 +241,7 @@ def bind(args):
     control = args.control.resolve(strict=True)
     data, stamp = _controls(control)
     result, info, conflicts = prepare_links(doc, data, ledger)
-    info.update(path=link(args.project, control), sha256=stamp,
+    info.update(path=link(args.project, control), sha256=stamp, has_sources=(origin / "sources.json").is_file(),
                 source_project=link(args.project, origin), ledger_sha256=ledger_hash)
     result["work"]["control"] = info
     impact = chapters.impact(doc, result, ledger, ledger)
@@ -278,6 +279,18 @@ def drift(project, work):
     for cid in work.get("recheck", []):
         changes.append({"id": cid, "path": INDEX, "reason": "上游变更，需核对受影响的采用稿"})
     control = work.get("control", {})
+    origin = local(project, control.get("source_project", "."))
+    if (origin / "sources.json").is_file():
+        try:
+            for record in sources.read_json(origin / "sources.json")["sources"]:
+                if record.get("required") is True and record.get("role") == "procurement":
+                    if digest(sources.source_path(origin, record)) != record["sha256"]:
+                        changes.append({"id": "采购原件", "path": record["name"],
+                                        "reason": "原件缺失或内容已变，先核最新依据"})
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            changes.append({"id": "采购原件", "path": "sources.json", "reason": "来源索引有误，先核原件"})
+    elif control.get("has_sources"):
+        changes.append({"id": "采购原件", "path": "sources.json", "reason": "来源索引缺失"})
     if control:
         for path, expected, kind in (
             (local(project, control["path"]), control["sha256"], "控制表"),
@@ -358,7 +371,7 @@ def resume(args):
     path = args.control or (local(project, control["path"]) if control else None)
     origin = args.source_project or (local(project, control["source_project"]) if control else project)
     hold = {item["id"] for item in changes}
-    changed_source = bool({"控制表", "原文总账"} & hold)
+    changed_source = bool(UPSTREAM & hold)
     linked_tasks = {}
     if path:
         try:
@@ -421,7 +434,7 @@ def resume(args):
                        (not owner or owner == t.get("owner")) for t in targets)
         active = [t for t in ready if matches(t)]
         waiting = [t for t in rest if matches(t)]
-        selected = [t for t in changes if t["id"] in ("控制表", "原文总账") or t["id"] == focus or
+        selected = [t for t in changes if t["id"] in UPSTREAM or t["id"] == focus or
                     (owner and report["work"].get(t["id"], {}).get("owner") == owner)]
         report["scope_filter"] = {"id": focus, "owner": owner}
         report["ready"], report["waiting"] = active, waiting

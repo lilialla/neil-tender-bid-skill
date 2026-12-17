@@ -4,6 +4,8 @@
 
 ## 新建
 
+开始前保存正在处理的文件，避免在关键步骤安装更新或切换网络。新版 `start` 仅在开工时读取本机最近45分钟的桌面日志，返回 `preflight` 提醒及匿名分类计数，不把日志写进项目。日志不可用时照常准备项目。不修改系统设置，不在后台运行。
+
 ```bash
 python3 -B "$T" start --folder "$NEW" --source "$PDF" --source "$FORM" --input "$ASSIGNMENTS"
 python3 -B "$T" resume --project "$NEW"

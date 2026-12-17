@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/neil-tender-bid-skill/scripts"
@@ -170,7 +171,9 @@ class WorkbenchTests(unittest.TestCase):
         raw = home / "采购.txt"
         raw.write_text("测试项目条款。", encoding="utf-8")
         dest = home / "30010101_演练"
-        result = self.run_cmd("start", "--source", raw, "--folder", dest)
+        with patch("doctor.diagnose", side_effect=OSError("synthetic")):
+            result = self.run_cmd("start", "--source", raw, "--folder", dest)
+        self.assertFalse(result["preflight"]["available"])
         self.assertEqual(result["summary"]["task_count"], 0)
         self.assertTrue(Path(result["control"]).exists())
         with self.assertRaises(ValueError):
@@ -182,7 +185,22 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(resumed["sources"]["freeze_status"], "none")
         self.assertEqual(resumed["sources"]["gates"]["G1"], "待核")
         (copy / "采购.txt").write_text("更新条件", encoding="utf-8")
-        self.assertEqual(self.run_cmd("resume", "--project", copy / dest.name)["sources"]["gates"]["G1"], "阻断")
+        changed = self.run_cmd("resume", "--project", copy / dest.name)
+        self.assertEqual(changed["sources"]["gates"]["G1"], "阻断")
+        self.assertEqual(changed["first_action"]["id"], "采购原件")
+
+    def test_preflight_only_exposes_counts_never_modifies_preferences(self):
+        import doctor
+        info = {"observed_span": ["01:00:01", "01:01:01"], "abnormal_closes": 1,
+                "events": {"updates": {"count": 1}}, "unreadable_log_count": 0, "connections": []}
+        with patch.object(doctor, "diagnose", return_value=info), patch.object(doctor, "_prefs", return_value={}), \
+                patch("doctor.subprocess.run") as command:
+            r = doctor.kickoff()
+            command.assert_not_called()
+        self.assertEqual(r["abnormal_closes"], 1)
+        self.assertEqual(r["update_installations"], 1)
+        self.assertNotIn("01:00:01", json.dumps(r))
+        self.assertTrue(r["reminder"])
 
     def test_resume_focus_handles_non_owner_blocks(self):
         rev = "missing"

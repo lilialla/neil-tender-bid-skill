@@ -10,6 +10,21 @@ import sys
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+def kickoff():
+    """Brief local reminder only. A broken or unavailable diagnostic never gates drafting."""
+    from argparse import Namespace
+    reminder = "先保存当前工作，应用更新留到空闲时安装。关键阶段保持网络出口稳定，每一分项完成即登记进度。"
+    try:
+        info = run(Namespace(zone=None, date=None, start=None, end=None, log_root=None, proxy_log=None))
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return {"reminder": reminder, "available": False}
+    return {"reminder": reminder, "available": bool(info["observed_span"]),
+            "window_minutes": 45, "abnormal_closes": info["abnormal_closes"],
+            "update_installations": info["events"].get("updates", {}).get("count", 0),
+            "pre_tls_resets": info["events"].get("pre_tls_resets", {}).get("count", 0),
+            "advice": info["advice"]}
+
+
 def _prefs():
     # Application preferences, not evidence that an installer actually ran.
     states = {}

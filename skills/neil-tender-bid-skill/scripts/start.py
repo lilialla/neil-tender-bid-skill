@@ -7,6 +7,7 @@ import re
 import tempfile
 
 import desk
+import doctor
 import sources
 import storage
 import workbook
@@ -32,6 +33,7 @@ def run(args):
         raise ValueError("业务资料请存放在代码仓库以外")
     if args.examples and args.input:
         raise ValueError("已有分工与参考示例不得混入同一份新表")
+    preflight = doctor.kickoff()
     match = re.match(r"^(\d{8})_", dest.name)
     prefix = match[1] if match else date.today().strftime("%y%m%d") + "01"
     name = prefix + "_投标分工与交付控制表_工作版.xlsx"
@@ -63,7 +65,7 @@ def run(args):
                 raise FileExistsError("目录已被占用，原有项目用 resume")
             workspace.rename(dest)
     issues = [r["name"] for r in record["sources"] if r["health"] != "readable"]
-    return {"status": "partial" if issues or control.get("issues") else "ok",
+    return {"status": "partial" if issues or control.get("issues") else "ok", "preflight": preflight,
             "stage": "已建工作目录，尚未拆标、核定或批准",
             "folder": str(dest), "project": str(dest / INNER), "control": str(dest / name),
             "revision": linked["revision"], "summary": control["summary"],

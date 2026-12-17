@@ -381,7 +381,7 @@ def run(args):
         import desk
         value = sources.read_json(args.checklist)
         changed = desk.drift(args.checklist.resolve().parent, value.get("work", {}))
-        if any(x["id"] in ("控制表", "原文总账", args.chapter) for x in changed):
+        if any(x["id"] in desk.UPSTREAM or x["id"] == args.chapter for x in changed):
             raise ValueError("表或所选分项存在版本差异，请先运行 resume 确认")
         if changed and not args.chapter:
             raise ValueError("有分项发生变化，请核对后用 --chapter 指定独立分项")
