@@ -16,15 +16,26 @@ INNER = Path(".ai_internal") / "投标"
 
 
 def resolve(path):
-    if (path / INNER / "chapters.json").is_file():
-        if (path / "chapters.json").exists() or (path / "sources.json").exists():
+    path = storage.local_path(path)
+    inner = path / INNER
+    if inner.is_dir() or inner.is_symlink():
+        inner = storage.local_path(inner)
+        if any((path / key).exists() for key in ("chapters.json", "sources.json", "requirements.csv")):
             raise ValueError("存在两个工作入口，须明确采用哪一份内部清单")
-        return path / INNER
+        if not (inner / "chapters.json").is_file():
+            raise ValueError("已有投标内部目录但缺少 chapters.json。先核云盘同步或恢复原索引，不能另起第二套进度")
+        return inner
+    if (path.name == INNER.name and path.parent.name == INNER.parent.name and
+            not (path / "chapters.json").exists() and (path / "sources.json").is_file()):
+        raise ValueError("内部工作索引缺失，请先核对原版本")
+    if (not (path / "chapters.json").exists() and
+            (path / "02_合编及用印_内部").is_dir() and any(path.glob("*_投标分工与交付控制表*.xlsx"))):
+        raise ValueError("存在项目工作表但未找到对应内部目录，核对同步或备份后继续")
     return path
 
 
 def run(args):
-    dest = args.folder.absolute()
+    dest = storage.private_path(args.folder)
     if not dest.parent.is_dir() or dest.exists() or dest.is_symlink():
         raise ValueError("请指定已有父目录下未占用的新文件夹，原有项目用 resume")
     if dest.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
@@ -64,7 +75,8 @@ def run(args):
             if dest.exists() or dest.is_symlink():
                 raise FileExistsError("目录已被占用，原有项目用 resume")
             workspace.rename(dest)
-    issues = [r["name"] for r in record["sources"] if r["health"] != "readable"]
+    issues = [r["name"] for r in record["sources"] if r["health"] != "readable"
+              or any(p["read_status"] == "unreadable" for p in r["pages"])]
     return {"status": "partial" if issues or control.get("issues") else "ok", "preflight": preflight,
             "stage": "已建工作目录，尚未拆标、核定或批准",
             "folder": str(dest), "project": str(dest / INNER), "control": str(dest / name),

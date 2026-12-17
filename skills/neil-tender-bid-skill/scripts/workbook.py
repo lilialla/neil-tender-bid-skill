@@ -46,7 +46,9 @@ LEGACY = {
     "owner": ("责任人", "主办", "负责人", "经办人", "提供人"),
     "status": ("状态", "进度", "当前状态", "完成状态", "确认状态"),
     "due": ("内部时限", "截止时间", "截止日期", "内部截止"),
-    "issue": ("缺件及下一步", "缺件", "下一步", "备注"),
+    "issue": ("缺件及下一步", "缺件"),
+    "remarks": ("备注",),
+    "next_step": ("下一步",),
     "chapter": ("章节", "对应章节", "分项编号"),
     "evidence": ("证据编号或位置", "证明材料", "证据位置"),
     "decision": ("决定及依据", "人工决定", "处理决定"),
@@ -74,7 +76,7 @@ def _key(value):
 
 
 def _load(path):
-    path = Path(path)
+    path = storage.local_path(path)
     if path.suffix.lower() != ".xlsx" or path.is_symlink() or not path.is_file():
         raise ValueError(f"请指定存在的普通 .xlsx 工作簿，不接受链接或宏文件（{path.name}）")
     if path.stat().st_size > 32 * 1024**2:
@@ -126,7 +128,20 @@ def _sheets(parts):
     return result
 
 
-def _rows(parts, target, strings):
+def _number_widths(parts):
+    """Preserve plain zero-padded Excel identifiers. Do not interpret currency/date formats."""
+    if "xl/styles.xml" not in parts:
+        return {}
+    styles = _xml(parts, "xl/styles.xml")
+    widths = {e.get("numFmtId"): len(e.get("formatCode"))
+              for e in styles.findall(f"{X}numFmts/{X}numFmt")
+              if re.fullmatch(r"0{2,64}", e.get("formatCode", ""))}
+    return {str(i): widths[style.get("numFmtId")]
+            for i, style in enumerate(styles.findall(f"{X}cellXfs/{X}xf"))
+            if style.get("numFmtId") in widths}
+
+
+def _rows(parts, target, strings, widths=None, formatted=None):
     rows = {}
     xml = _xml(parts, target)
     for cell in xml.iter(X + "c"):
@@ -157,6 +172,8 @@ def _rows(parts, target, strings):
                 if not math.isfinite(n):
                     raise ValueError
                 row[col] = int(n) if n.is_integer() else n
+                if widths and cell.get("s") in widths and n.is_integer() and n >= 0:
+                    formatted[ref] = str(int(n)).zfill(widths[cell.get("s")])
             except ValueError as e:
                 raise ValueError(f"无效数值 {ref}") from e
         elif kind == "b":
@@ -166,10 +183,12 @@ def _rows(parts, target, strings):
     return rows
 
 
-def _record(row, mapping, sheet, num, issues, epoch):
+def _record(row, mapping, sheet, num, issues, epoch, formatted=None):
     record = {}
     for field, col in mapping.items():
         value = row.get(col, "")
+        if formatted and field in ("id", "key", "chapter", "references", "requirements", "task_ids"):
+            value = formatted.get(f"{col}{num}", value)
         if value is None:
             issues.append(f"{sheet}!{col}{num} 含公式或错误值，未作为人工记录读取")
             value = ""
@@ -185,6 +204,11 @@ def _legacy_header(rows):
         mapping = {k: next((columns[title] for title in variants if title in columns), "")
                    for k, variants in LEGACY.items()}
         if mapping["id"] and mapping["title"]:
+            headers = [_text(value) for value in rows[num].values()]
+            for col in set(mapping.values()) - {""}:
+                title = _text(rows[num][col])
+                if headers.count(title) > 1:
+                    raise ValueError(f"旧表第{num}行表头“{title}”重复，请明确采用列")
             return num, mapping
     return None, {}
 
@@ -229,15 +253,22 @@ def _read(parts):
     issues = result["issues"]
     kinds = dict(zip(HEADERS, ("tasks", "facts", "evidence", "execution")))
     seen = {k: set() for k in kinds.values()}
+    widths = _number_widths(parts)
     if native:
         summary = _rows(parts, paths["总览"], strings)
+        scoring = _rows(parts, paths["模拟评审"], strings)
+        result["overview_sha256"] = sha256(json.dumps(
+            [{n: {c: v for c, v in row.items() if v != ""} for n, row in sheet.items()
+              if any(v != "" for v in row.values())} for sheet in (summary, scoring)],
+            sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         result["schedule"] = {
             k: _record(summary.get(n, {}), {"due": "F"}, "总览", n, issues, epoch)["due"]
             for k, n in (("queries", 7), ("deadline", 8), ("internal", 9))
         }
         result["schedule"]["compiler"] = _text(summary.get(9, {}).get("C"))
     for sheet in HEADERS if native else paths:
-        rows = _rows(parts, paths[sheet], strings)
+        formatted = {}
+        rows = _rows(parts, paths[sheet], strings, widths, formatted)
         if native:
             start, mapping, kind = 7, _native_header(rows, sheet), kinds[sheet]
         else:
@@ -251,7 +282,7 @@ def _read(parts):
         for num, row in sorted(rows.items()):
             if num <= start or not any(v is None or _text(v) for v in row.values()):
                 continue
-            r = _record(row, mapping, sheet, num, issues, epoch)
+            r = _record(row, mapping, sheet, num, issues, epoch, formatted)
             key = r.get("key") if kind == "facts" else r.get("id")
             if not key:
                 issues.append(f"{sheet} 第{num}行缺编号，未导入")
@@ -264,6 +295,11 @@ def _read(parts):
             if kind == "tasks":
                 if not native:
                     r.update(origin=sheet, scope="本案", digest="")
+                    # An instruction such as “按原表填” is not a missing attachment.
+                    for field, label in (("next_step", "下一步"), ("remarks", "备注")):
+                        note = r.pop(field)
+                        if note:
+                            r["detail"] = "\n".join(filter(None, (r["detail"], f"{label} {note}")))
                 r["example"] = r["scope"] == "示例"
                 r["requirement_ids"] = _ids(r.pop("requirements"))
                 if r["scope"] not in ("本案", "示例"):
@@ -354,8 +390,9 @@ def _additions(tasks, requirements, issues):
         else:
             new.append(task)
     for old in tasks:
-        if old.get("digest") and any(_key(rid) not in incoming for rid in old["requirement_ids"]):
-            issues.append(f"{old['id']} 对应要求已不在本次总账内，保留原记录待核")
+        removed = [rid for rid in old["requirement_ids"] if _key(rid) not in incoming]
+        if old["scope"] == "本案" and removed:
+            issues.append(f"{old['id']} 对应要求 {'、'.join(removed)} 已不在本次总账内，保留原记录待核")
     return new
 
 
@@ -458,7 +495,7 @@ def _change_sheet(parts, rows_to_add, clear_examples):
 
 
 def _write_new(parts, destination, expected, guards):
-    path = Path(destination)
+    path = storage.private_path(destination)
     if path.suffix.lower() != ".xlsx":
         raise ValueError("输出必须是 .xlsx")
     if path.exists() or path.is_symlink():
@@ -518,7 +555,7 @@ def build(output=None, *, template=None, source=None, requirements=None, example
         raise ValueError("--template 仅适用于新建或从旧表整理")
     additions = []
     if requirements:
-        requirements = Path(requirements)
+        requirements = storage.local_path(requirements)
         guards[requirements] = sources.sha256(requirements)
         additions = _additions(control["tasks"], sources.read_requirements(requirements), issues)
     if output:

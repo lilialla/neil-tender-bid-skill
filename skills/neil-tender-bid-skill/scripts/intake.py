@@ -12,7 +12,6 @@ import re
 import shutil
 import stat
 import struct
-import sys
 import tempfile
 import unicodedata
 import zipfile
@@ -28,7 +27,7 @@ MAX_DEPTH = 3
 MAX_RATIO = 250
 CHUNK = 1024**2
 OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
-SUFFIXES = {".pdf", ".zip", ".txt", ".md", ".rtf", ".csv", ".png", ".jpg", ".jpeg", ".tif",
+SUFFIXES = {".pdf", ".zip", ".txt", ".md", ".rtf", ".csv", ".tsv", ".png", ".jpg", ".jpeg", ".tif",
             ".tiff", ".heic", ".webp", ".doc", ".xls", ".ppt", ".eml", ".m4a", ".mp3", ".bin", *OFFICE}
 
 
@@ -44,22 +43,17 @@ def register(subparsers):
     action = command.add_mutually_exclusive_group()
     action.add_argument("--apply", action="store_true", help="按哈希归档并原子更新清单")
     action.add_argument("--verify", action="store_true", help="只读逐项核对归档字节")
-    command.set_defaults(handler=lambda a: run(a.project, a.source, batch=a.batch, apply=a.apply, verify=a.verify))
+    command.add_argument("--expect", help="与 --apply 一起核对上次预览返回的 preview_digest")
+    command.set_defaults(handler=lambda a: run(a.project, a.source, batch=a.batch, apply=a.apply,
+                                               verify=a.verify, expect=a.expect))
 
 
-def _local(path):
-    path = Path(path).absolute()
-    for p in (path, *path.parents):
-        if p.is_symlink():
-            # macOS creates temporary directories under an OS-managed /var alias.
-            if sys.platform == "darwin" and str(p) in ("/tmp", "/var") and p.resolve() == Path("/private") / p.name:
-                continue
-            raise ValueError("路径包含符号链接")
-    return path.resolve()
+_local = storage.local_path
 
 
 @contextmanager
 def _writer(directory):
+    directory = storage.private_path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with storage.project_guard(directory):
         yield
@@ -105,8 +99,10 @@ def _load(directory):
         return {"schema": 1, "objects": {}, "batches": []}
     if not file.is_file():
         raise ArchiveError("归档清单须为普通文件")
-    data = sources.read_json(file)
     try:
+        data = sources.read_json(file)
+        if not isinstance(data, dict):
+            raise ArchiveError("归档清单格式不符")
         if data.pop("checksum") != hashlib.sha256(storage.encode(data)).hexdigest():
             raise ArchiveError("归档清单已变，先核对版本")
         if data["schema"] != 1 or not isinstance(data["batches"], list):
@@ -123,11 +119,40 @@ def _load(directory):
     return data
 
 
+def document_suffix(path, aliases=None):
+    """Use a checked receipt alias without changing the first stored path or guessing by bytes."""
+    path = Path(path)
+    original = path.suffix.lower()
+    if (original in (".pdf", ".docx") or path.parent.name != "objects"
+            or path.parent.parent.name != "intake" or not re.fullmatch(r"[a-f0-9]{64}", path.stem)):
+        return original
+    if aliases is None:
+        path = _local(path)
+        history = _load(path.parent.parent)
+        record = history["objects"].get(path.stem)
+        if (not record or record["path"] != "intake/objects/" + path.name
+                or not _matches(path, path.stem, record["size"])):
+            return original
+        aliases = (row for batch in history["batches"] for row in batch["entries"] if row["sha256"] == path.stem)
+    suffixes = {Path(a["name"]).suffix.lower() for a in aliases}
+    return next((s for s in (".pdf", ".docx", ".txt", ".md", ".csv", ".tsv") if s in suffixes), original)
+
+
 def summary(project):
     history = _load(_local(Path(project) / "intake"))
     batches = history["batches"]
+    # Last observed is only a locator. A resubmitted old copy never decides adoption.
+    versions, last = defaultdict(set), {}
+    for batch in batches:
+        for row in batch["entries"]:
+            key = _key(row["name"])
+            versions[key].add(row["sha256"])
+            last[key] = {"batch": batch["batch"], **{k: row[k] for k in ("name", "sha256", "path")}}
+    conflicts = [{**row, "other_versions": sorted(versions[key] - {row["sha256"]})}
+                 for key, row in last.items() if len(versions[key]) > 1]
     return {"present": bool(batches), "batches": len(batches), "objects": len(history["objects"]),
             "members": sum(b["counts"]["members"] for b in batches),
+            "version_conflicts": conflicts,
             "partial_batches": [b["batch"] for b in batches if b["status"] == "partial"],
             "last": {k: batches[-1][k] for k in ("batch", "status", "counts")} if batches else None}
 
@@ -142,7 +167,11 @@ def _verify(directory, history):
         raise ArchiveError("没有已归档批次")
     errors = []
     for digest, obj in history["objects"].items():
-        if not _matches(directory.parent / obj["path"], digest, obj["size"]):
+        try:
+            valid = _matches(directory.parent / obj["path"], digest, obj["size"])
+        except OSError:
+            valid = False
+        if not valid:
             errors.append({"location": obj["path"], "error": "文件缺失、链接或内容改变"})
     return {"status": "failed" if errors else "ok", "applied": False, "verified": len(history["objects"]) - len(errors),
             "errors": errors, "counts": {"objects": len(history["objects"]), "errors": len(errors)}}
@@ -230,7 +259,7 @@ def _inspect(stream, suffix):
             return pages
         except Exception as exc:
             raise ValueError("PDF 加密、损坏或无可定位页面") from exc
-    elif suffix in (".txt", ".md", ".csv") and not any(chunk.strip() for chunk in iter(lambda: stream.read(CHUNK), b"")):
+    elif suffix in (".txt", ".md", ".csv", ".tsv") and not any(chunk.strip() for chunk in iter(lambda: stream.read(CHUNK), b"")):
         raise ValueError("空白文本")
     return None
 
@@ -275,14 +304,17 @@ class _Intake:
             yield
         except ArchiveError:
             raise
-        except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, EOFError,
+        except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, EOFError, IndexError, OverflowError,
                 zlib.error, struct.error) as exc:
             self.error(location, exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc))
 
     def store(self, data, digest, size, suffix):
         obj = self.objects.get(digest, {"path": _object_path(digest, suffix), "size": size})
         if digest not in self.hashed:
-            path = self.directory.parent / obj["path"]
+            try:
+                path = _local(self.directory.parent / obj["path"])
+            except ValueError as exc:
+                raise ArchiveError("归档内容路径包含符号链接，停止写入") from exc
             if path.exists() or path.is_symlink():
                 if not _matches(path, digest, size):
                     raise ArchiveError(f"已存档内容异常，停止写入：{obj['path']}")
@@ -406,22 +438,43 @@ class _Intake:
                 "counts": counts, "entries": self.entries, "packages": self.packages, "errors": self.errors}
 
 
-def run(project, files=(), *, batch=None, apply=False, verify=False):
+def run(project, files=(), *, batch=None, apply=False, verify=False, expect=None):
+    if expect and not apply:
+        raise ValueError("--expect 只用于将预览中的来件归档")
     if (verify and (batch or apply or files)) or (not verify and not files):
         raise ValueError("指定至少一个 --source，或仅用 --verify 检查归档")
     if batch is not None and (not batch.strip() or len(batch) > 120 or not batch.replace("　", " ").isprintable()):
         raise ValueError("请使用简短明确的批次标签")
     directory = _local(Path(project) / "intake")
-    if apply and any(directory.is_relative_to(Path(f).resolve()) for f in files if not Path(f).is_symlink()):
-        raise ValueError("收件目录不能建在所选来源内部，请改用另一工作位置")
+    if apply:
+        for source in files:
+            try:
+                original = _local(source)
+            except (ValueError, OSError, RuntimeError):
+                continue  # visit() will report this source and retain the independent ones.
+            if directory.is_relative_to(original):
+                raise ValueError("收件目录不能建在所选来源内部，请改用另一工作位置")
     with _writer(directory) if apply else nullcontext():
+        manifest = directory / "manifest.json"
+        initial = sources.sha256(_local(manifest)) if manifest.is_file() else None
         history = _load(directory)
         if verify:
             return _verify(directory, history)
+        def preview_token(result):
+            return hashlib.sha256(storage.encode([initial, result["batch"], result["digest"],
+                                                  result["counts"]])).hexdigest()
+        if expect and preview_token(_Intake(directory, history, False).scan(files, batch)) != expect:
+            raise ArchiveError("来件或归档记录已变化，请先按新内容预览")
         result = _Intake(directory, history, apply).scan(files, batch)
+        token = preview_token(result)
+        if expect and expect != token:
+            raise ArchiveError("归档期间输入变化，清单未更新，请先核对来源")
         replayed = any((b["batch"], b["digest"]) == (result["batch"], result["digest"]) for b in history["batches"])
         accepted = apply and bool(result["entries"])
         if accepted and not replayed:
+            current = sources.sha256(_local(manifest)) if manifest.is_file() else None
+            if initial != current:
+                raise ArchiveError("收件期间归档清单已变化，保留现有记录，请重读后再试")
             history["batches"].append({**result, "received_at": datetime.now(timezone.utc).isoformat()})
             _save_manifest(directory, history)
-        return {**result, "applied": accepted, "replayed": replayed}
+        return {**result, "applied": accepted, "replayed": replayed, "preview_digest": token}

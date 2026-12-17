@@ -7,6 +7,7 @@ import stat
 from xml.etree import ElementTree as ET
 
 import intake
+import sources
 import storage
 
 MAX_BYTES = 128 * 1024**2
@@ -113,18 +114,9 @@ def _units(stream, suffix, gaps):
     if suffix == ".docx":
         yield from _word(stream, gaps)
     elif suffix == ".pdf":
-        from pypdf import PdfReader
-        reader = PdfReader(stream, strict=True)
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise ValueError("PDF 加密")
-        for index, page in enumerate(reader.pages, 1):
-            try:
-                text = page.extract_text() or ""
-            except Exception:
-                gaps.append({"page": index, "reason": "本页文字读取失败"})
-                continue
+        for index, text in enumerate(sources.pdf_texts(stream), 1):
             if not text.strip():
-                gaps.append({"page": index, "reason": "无文字层，核对扫描或空白页"})
+                gaps.append({"page": index, "reason": "无可靠文字层，请核对扫描、乱码或空白页"})
             yield text, {"page": index}
     else:
         for index, line in enumerate(iter(lambda: stream.readline(MAX_XML + 1), b""), 1):
@@ -165,7 +157,7 @@ def _read(path, aliases, content, match, cache):
         raise ValueError("非普通文件或空文件")
     if before.st_size > MAX_BYTES:
         raise ValueError("文件超过单件上限，未校验哈希和正文")
-    suffix = path.suffix.lower()
+    suffix = intake.document_suffix(path, aliases)
     hits, gaps = [], []
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         digest = hashlib.sha256()
@@ -194,9 +186,8 @@ def _read(path, aliases, content, match, cache):
 
 
 def _destination(path):
-    dest = intake._local(path)
-    if (dest.suffix.lower() != ".json" or dest.is_relative_to(Path(__file__).resolve().parents[1])
-            or any((p / ".git").exists() for p in dest.parents)):
+    dest = storage.private_path(path)
+    if dest.suffix.lower() != ".json":
         raise ValueError("请指定 Skill 和代码仓库以外的私有 JSON 路径")
     if dest.exists():
         raise ValueError("不覆盖已有文件，请指定新路径")
@@ -221,7 +212,7 @@ def run(args):
             for path, aliases in _files(root, gaps):
                 scanned += 1
                 by_name = [{"filename": a["name"], "queries": qs} for a in aliases if (qs := match(a["name"]))]
-                content = args.content and path.suffix.lower() in SUPPORTED
+                content = args.content and intake.document_suffix(path, aliases) in SUPPORTED
                 if args.content and not content:
                     gaps.append({"path": str(path), "reason": "只查文件名，不展开压缩包或解析此格式"})
                 if not by_name and not content:

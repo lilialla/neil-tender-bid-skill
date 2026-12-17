@@ -1,12 +1,18 @@
 # neil-tender-bid-skill
 
-这是一份给 AI 助手用的本地说明，外加几个检查脚本，用来协助准备中文投标文件。当前版本 `0.2.1`。
+这是一份给 AI 助手用的本地说明，外加几个检查脚本，用来协助准备中文投标文件。当前版本 `0.3.0`。
 
 采购人发出招标文件、采购文件、询价文件或磋商文件之后，里面通常散落着很多必须满足的条件：谁有资格、要交什么证明、怎样评分、什么格式、什么期限、合同里还要承诺什么。这些话不一定集中在一页。漏掉一条、用错人、把上一版报价留在新文件里，都可能使这次响应无效。
 
 这个仓库约定助手怎么把这些条件读全、列成一张可以核对的表、再按章节写响应。人决定用哪份材料、是否作出承诺、是否盖章和递交。脚本只核对文件有没有被换掉、编号是否对得上、同一事实在各章是否一致。
 
 它不是投标网站，也不会登录采购平台、盖章或替你提交。
+
+## 怎么选择入口
+
+已有分工、接续或故障恢复先查 `resume`。新项目用 `start` 登记原件和表格。助手通过 `ledger` 读原文行号并按实际判断生成九列要求，通过 `bind` 关联工作表，`checkpoint` 留下当前分项版本。采购人原表需要整体保留时用 `word --keep-context`，仅节选不可直接代替整份附件。用 `review --control` 从工作表复算不同情景。
+
+对照合编实际页序和受检文件后，用 `record` 登记候选、逐项核对、已有批准或实际凭据，最后用 `status` 核查对应记录。各项均不代办外部执行。
 
 ## 已有资料从哪里接着做
 
@@ -97,6 +103,8 @@ uv run --no-project --with-requirements requirements.txt \
   python skills/neil-tender-bid-skill/scripts/tender.py --help
 ```
 
+中文 PDF 出现乱码或空文字时可使用本地 Poppler 的 `pdftotext` 尝试按原页恢复。未能恢复时保留问题，不能认作空白或通过，不会上传原件。
+
 没有 `uv` 时，用已经装好 `pypdf` 的 Python 运行同一条 `tender.py`。不确定某个子命令的参数时，运行 `tender.py <子命令> --help`，不要按名字猜测。
 
 ## 从一份采购文件开始
@@ -145,6 +153,8 @@ python3 skills/neil-tender-bid-skill/scripts/tender.py attach-ocr \
 | [review](skills/neil-tender-bid-skill/references/review.md) | 数值、单位、人员和证据页交叉核对，按条件测算得分 |
 | [stamps](skills/neil-tender-bid-skill/references/stamps.md) | 核定母稿、抽页、签章清单及纸质扫描页映射 |
 | [doctor](skills/neil-tender-bid-skill/references/desk.md#中断恢复) | 本机日志时间与类型汇总，不读取对话，不持续运行 |
+| [ledger](skills/neil-tender-bid-skill/references/ledger.md) | 回读原件页行，按已作的判断生成引文及九列总账，保护旧账 |
+| [record](skills/neil-tender-bid-skill/references/record.md) | 预览或登记已核候选、分阶段复核、批准及递交凭据 |
 | `init` | 新建项目目录，登记采购原件，建立空要求表 |
 | `attach-ocr` | 扫描件已经有 MinerU 全本识别结果时，挂到原件上 |
 | `check` | 看来源是否可读、要求表是否还能对回原文 |

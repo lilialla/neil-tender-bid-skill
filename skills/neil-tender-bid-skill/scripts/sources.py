@@ -8,11 +8,15 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
+import math
 from pathlib import Path
 import re
 import zipfile
 from xml.etree import ElementTree as ET
+
+import storage
 
 COLUMNS = ["requirement_id", "source_locations", "source_text", "requirement",
            "type_and_consequence", "satisfaction_condition", "required_response_or_proof",
@@ -41,12 +45,58 @@ def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def pdf_texts(path: Path) -> list[str]:
+def _garbled(text):
+    return any(c in text for c in ("\x00", "\ufffd")) or bool(
+        re.search(r"[\x01-\x08\x0b\x0e-\x1f]", text))
+
+
+def _alternate_native_text(stream, count):
+    """One offline pass over the same original. Never invoke OCR or send content."""
+    import shutil
+    import subprocess
+    tool = shutil.which("pdftotext")
+    if not tool:
+        return []
+    try:
+        stream.seek(0)
+        result = subprocess.run([tool, "-layout", "-enc", "UTF-8", "-", "-"],
+                                input=stream.getvalue() if isinstance(stream, io.BytesIO) else stream.read(),
+                                capture_output=True, timeout=40, check=True)
+        pages = result.stdout.decode("utf8").split("\f")
+        if pages and not pages[-1].strip():
+            pages.pop()
+        return pages if len(pages) == count else []
+    except (OSError, ValueError, subprocess.SubprocessError, io.UnsupportedOperation):
+        return []
+
+
+def pdf_pages(path):
     from pypdf import PdfReader
     reader = PdfReader(path)
     if reader.is_encrypted and not reader.decrypt(""):
         raise ValueError("PDF加密，无法读取")
-    return [page.extract_text(extraction_mode="layout") or "" for page in reader.pages]
+    values = []
+    for page in reader.pages:
+        try:
+            text = (page.extract_text(extraction_mode="layout") or "") if "/Contents" in page else ""
+        except Exception:
+            text = "\ufffd"
+        values.append(text)
+    alt = (_alternate_native_text(reader.stream, len(values))
+           if any(_garbled(t) or not t.strip() for t in values) else [])
+    out = []
+    for i, text in enumerate(values):
+        if (_garbled(text) or not text.strip()) and alt and alt[i].strip() and not _garbled(alt[i]):
+            out.append((alt[i], "native_pdf_poppler_layout"))
+        elif _garbled(text):
+            out.append(("", "native_pdf_unreliable"))
+        else:
+            out.append((text, "native_pdf_layout_text"))
+    return out
+
+
+def pdf_texts(path: Path) -> list[str]:
+    return [text for text, _ in pdf_pages(path)]
 
 
 def word_texts(path: Path) -> list[str]:
@@ -85,11 +135,25 @@ def word_texts(path: Path) -> list[str]:
 
 
 def read_json(path: Path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    def unique(fields):
+        obj = {}
+        for key, value in fields:
+            if key in obj:
+                raise ValueError("JSON含重复字段，不能确认采用值：" + key[:60])
+            obj[key] = value
+        return obj
+
+    def finite(value):
+        n = float(value)
+        if not math.isfinite(n):
+            raise ValueError("存在无效数值")
+        return n
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique,
+                      parse_constant=finite, parse_float=finite)
 
 
 def write_json(path: Path, value: dict) -> None:
-    Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    storage.write(path, storage.encode(value), replace=Path(path).exists())
 
 
 def read_requirements(path: Path) -> list[dict]:
@@ -122,29 +186,34 @@ def validate_requirements(rows: list[dict]) -> dict:
     return indexed
 
 
-def write_requirements(path: Path, rows: list[dict]) -> None:
+def encode_requirements(rows: list[dict]) -> bytes:
     validate_requirements(rows)
-    with Path(path).open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return stream.getvalue().encode("utf-8")
+
+
+def write_requirements(path: Path, rows: list[dict]) -> None:
+    storage.write(path, encode_requirements(rows), replace=Path(path).exists())
 
 
 def inspect_file(path: Path) -> dict:
-    path = Path(path).resolve(strict=True)
+    path = storage.local_path(path)
+    if not path.is_file():
+        raise ValueError("未找到指定的普通来源文件：" + path.name)
     record = {"name": path.name, "path": str(path), "sha256": sha256(path),
               "role": "procurement", "required": True, "version": "待核对原文版本",
               "health": "readable", "pages": [], "error": ""}
-    if not path.is_file():
-        raise ValueError("来源必须为常规文件")
     try:
         with path.open("rb") as stream:
             head = stream.read(4096)
         if not head or not head.strip(b"\0"):
             raise ValueError("空文件或全零文件头，不能作为可用来源")
         if path.suffix.lower() == ".pdf":
-            texts = pdf_texts(path)
-            method = "native_pdf_layout_text"
+            native = pdf_pages(path)
+            texts = [text for text, _ in native]
         elif path.suffix.lower() == ".docx":
             texts = word_texts(path)
             method = "word_logical_blocks"
@@ -157,6 +226,8 @@ def inspect_file(path: Path) -> dict:
         if not texts:
             raise ValueError("来源没有页面")
         for number, text in enumerate(texts, 1):
+            if path.suffix.lower() == ".pdf":
+                method = native[number - 1][1]
             record["pages"].append({"number": number, "text": text,
                 "text_sha256": hashlib.sha256(text.encode()).hexdigest(), "method": method,
                 "read_status": "needs_review" if text.strip() else "unreadable", "read_basis": "",
@@ -170,15 +241,15 @@ def inspect_file(path: Path) -> dict:
 
 
 def initialize(project: Path, paths: list[Path]) -> dict:
-    project = Path(project)
+    project = storage.private_path(project)
     if not paths:
         raise ValueError("至少提供一个当前采购来源")
     if project.exists():
         raise FileExistsError("工作目录已存在；请读取并继续，或选择新的工作目录，不能重新初始化覆盖")
     records = [inspect_file(path) for path in paths]
-    if len({record["name"] for record in records}) != len(records):
+    if len({record["name"].casefold() for record in records}) != len(records):
         raise ValueError("来源同名，需在工作副本中区分后再初始化，避免来源位置歧义")
-    project.mkdir(parents=True)
+    project.mkdir(parents=True, mode=0o700)
     value = {"schema_version": 1,
         "scope": {"status": "needs_review", "basis": "", "missing": []},
         "sources": records,
@@ -320,14 +391,14 @@ def attach_ocr(project: Path, source: Path, input_pdf: Path, result: Path) -> di
     current = sha256(source)
     if current != record.get("sha256") or sha256(input_pdf) != current:
         raise ValueError("OCR输入必须与登记及当前采购原PDF的全本字节完全相同")
-    native = pdf_texts(source)
+    native = pdf_pages(source)
     pages = record.get("pages", [])
     if (not native or any(type(page.get("number")) is not int for page in pages)
             or [page.get("number") for page in pages] != list(range(1, len(native) + 1))):
         raise ValueError("库存页码须与原PDF页数一致、唯一且连续")
-    for page, text in zip(pages, native):
+    for page, (text, method) in zip(pages, native):
         if (page.get("text") != text or page.get("text_sha256") != text_sha256(text)
-                or page.get("method") != "native_pdf_layout_text"):
+                or page.get("method") != method):
             raise ValueError("登记的原生文字与原PDF不符；不能用OCR覆盖原生文字")
     result_hash = sha256(result)
     texts = parse_mineru_content_list(read_json(result), len(native))
@@ -364,10 +435,15 @@ def parse_locations(value: str) -> list[dict]:
     return result
 
 
-def check_project(project: Path) -> dict:
+def _written(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_project(project: Path, *, inventory=None, rows=None) -> dict:
     project = Path(project)
-    inventory = read_json(project / "sources.json")
-    rows = read_requirements(project / "requirements.csv")
+    inventory = read_json(project / "sources.json") if inventory is None else inventory
+    rows = read_requirements(project / "requirements.csv") if rows is None else rows
+    validate_requirements(rows)
     findings, hints = [], []
 
     def issue(gate, key, result, evidence):
@@ -376,7 +452,7 @@ def check_project(project: Path) -> dict:
     if inventory.get("schema_version") != 1:
         raise ValueError("来源文件schema_version不支持")
     scope = inventory.get("scope", {})
-    if scope.get("status") != "confirmed" or not scope.get("basis") or scope.get("missing"):
+    if scope.get("status") != "confirmed" or not _written(scope.get("basis")) or scope.get("missing"):
         issue("G1", "控制来源范围", "待核", "核对所给文件、公告、补遗、附件及缺失项；唯一且明确的来源可按事实直接记录")
     records = inventory.get("sources", [])
     if not records or not any(r.get("role") == "procurement" and r.get("required") is True for r in records):
@@ -399,7 +475,7 @@ def check_project(project: Path) -> dict:
         if record.get("health") != "readable" and relevant:
             issue("G1", name, "阻断", record.get("error") or "来源不可读")
         if not relevant:
-            if not record.get("exclusion_basis"):
+            if not _written(record.get("exclusion_basis")):
                 issue("G1", name, "待核", "非控制或非必要文件须说明用途及排除依据")
             continue
         pages = record.get("pages", [])
@@ -409,8 +485,9 @@ def check_project(project: Path) -> dict:
             try:
                 actual = source_path(project, record)
                 if actual.suffix.lower() == ".pdf":
-                    native_texts = pdf_texts(actual)
-                    native_method = "native_pdf_layout_text"
+                    actual_pages = pdf_pages(actual)
+                    native_texts = [t for t, _ in actual_pages]
+                    native_method = [m for _, m in actual_pages]
                 elif actual.suffix.lower() == ".docx":
                     native_texts = word_texts(actual)
                     native_method = "word_logical_blocks"
@@ -453,8 +530,11 @@ def check_project(project: Path) -> dict:
                 issue("G1", place, "阻断", "工作文字被改动，须重新核对原件并更新文字来源记录")
             page_number = page["number"]
             if (native_texts is not None and type(page_number) is int and 1 <= page_number <= len(native_texts)
-                    and (native_raw != native_texts[page_number - 1] or page.get("method") != native_method)):
+                    and (native_raw != native_texts[page_number - 1] or page.get("method") !=
+                         (native_method[page_number - 1] if isinstance(native_method, list) else native_method))):
                 issue("G1", place, "阻断", "登记的原生文字或提取方式与原件不符；不得用OCR覆盖原生文字")
+            if page.get("method") == "native_pdf_unreliable" and not has_ocr:
+                issue("G1", place, "阻断", "原生文字有乱码。须重新提取或关联经核实的OCR，不能认作空白页")
             try:
                 raw = page_working_text(page)
             except ValueError as error:
@@ -478,7 +558,7 @@ def check_project(project: Path) -> dict:
                     if not reviewed:
                         issue("G1", place, "待核", "OCR读取确认未绑定当前原件、输入、结果及本页文字版本")
             working_texts[(name, page_number)] = raw
-            if page.get("read_status") != "verified" or not page.get("read_basis"):
+            if page.get("read_status") != "verified" or not _written(page.get("read_basis")):
                 issue("G1", place, "待核", "文本层不证明表格、图片或脚注已可靠读取；需原页核对或经授权的MinerU结果")
             lines = raw.splitlines()
             for number, line in enumerate(lines, 1):
@@ -487,7 +567,7 @@ def check_project(project: Path) -> dict:
             covered = set()
             for block in page.get("coverage", []):
                 start, end = block.get("start_line"), block.get("end_line")
-                if not isinstance(start, int) or not isinstance(end, int) or start < 1 or end < start or end > len(lines):
+                if type(start) is not int or type(end) is not int or start < 1 or end < start or end > len(lines):
                     issue("G2", place, "阻断", "覆盖记录超出文字行范围")
                     continue
                 span = set(range(start, end + 1))
@@ -502,7 +582,7 @@ def check_project(project: Path) -> dict:
                 linked = block.get("requirement_ids", [])
                 if state == "requirements_found" and not linked:
                     issue("G2", place, "阻断", "提取到要求却未给出要求编号")
-                if state == "no_requirement" and (linked or not block.get("note")):
+                if state == "no_requirement" and (linked or not _written(block.get("note"))):
                     issue("G2", place, "阻断", "无要求范围须写明理由且不能同时引用要求")
                 for req in linked:
                     matching = next((row for row in rows if row["requirement_id"] == req), None)
@@ -554,27 +634,57 @@ def check_project(project: Path) -> dict:
             if loc["role"] == "冲突" and not row["ambiguity_or_clarification"].strip():
                 issue("G2", req, "待核", "冲突来源需记录负责人的解释和处理，不能由模型静默选择")
         cited_text = "\n".join(working_texts.get((loc["name"], number), "") for loc in locations
+                               if loc["end"] <= len(lookup.get(loc["name"], {}).get("pages", []))
                                for number in range(loc["start"], loc["end"] + 1))
         normalize = lambda text: re.sub(r"\s+", "", text)
         if any(normalize(quote) not in normalize(cited_text) for quote in row["source_text"].split("\n---\n")):
             issue("G2", req, "待核", "引文与所引页工作文字不一致，需回读原页；多段原文使用换行---换行分隔")
     for name in ("references", "scoring", "forms"):
         item = inventory.get("cross_checks", {}).get(name, {})
-        if item.get("status") not in {"通过", "不适用"} or not item.get("basis"):
+        if item.get("status") not in {"通过", "不适用"} or not _written(item.get("basis")):
             issue("G2", name, "待核", "跨页/附件引用、实际评分规则与固定表式需源侧反查；不适用须依据")
     payload = {"inventory": inventory, "requirements": rows, "live_sources": live}
     if live_ocr:
         payload["live_ocr"] = live_ocr
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    frozen_file = project / "freeze.json"
-    frozen = read_json(frozen_file) if frozen_file.exists() else {}
+    frozen_status = _freeze_status(project, digest)
     groups = {gate: ("阻断" if any(f["result"] == "阻断" and f["gate"] == gate for f in findings)
                      else "待核" if any(f["gate"] == gate for f in findings) else "通过") for gate in ("G1", "G2")}
     return {"gates": groups, "findings": findings, "risk_hints": hints, "digest": digest,
             "can_freeze": not findings, "requirement_count": len(rows),
             "source_pages": sum(len(r.get("pages", [])) for r in records if r.get("required") and r.get("role") == "procurement"),
-            "freeze_status": "none" if not frozen else "current" if frozen.get("digest") == digest else "stale",
+            "freeze_status": frozen_status,
             "limit": "确定性检查不能证明语义无漏项；需逐范围阅读、原页核对与真实人工冻结。"}
+
+
+def _valid_snapshot(folder, project, digest):
+    try:
+        record = read_json(storage.local_path(folder / "freeze.json"))
+        return (record.get("digest") == digest and
+                all(isinstance(record.get(k), str) and record[k].strip()
+                    for k in ("reviewer", "decision_reference", "recorded_at")) and
+                datetime.fromisoformat(record["recorded_at"]).tzinfo is not None and
+                read_json(storage.local_path(folder / "sources.json")) == read_json(project / "sources.json") and
+                read_requirements(storage.local_path(folder / "requirements.csv")) ==
+                read_requirements(project / "requirements.csv"))
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return False
+
+
+def _freeze_status(project, digest):
+    current = project / "freeze.json"
+    if not current.exists() and not current.is_symlink():
+        return "none"
+    try:
+        frozen = read_json(storage.local_path(current))
+        if frozen.get("digest") != digest:
+            return "stale"
+        folder = project / "frozen" / digest
+        if _valid_snapshot(folder, project, digest) and read_json(folder / "freeze.json") == frozen:
+            return "current"
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return "invalid"
 
 
 def freeze(project: Path, reviewer: str, decision_reference: str, expected_digest: str) -> Path:
@@ -585,17 +695,23 @@ def freeze(project: Path, reviewer: str, decision_reference: str, expected_diges
         raise ValueError("确认后输入已变化，请展示当前版本再确认")
     if not report["can_freeze"]:
         raise ValueError("来源或要求存在未结案项；可继续工作稿，不能把继续决定登记为完整冻结")
-    folder = Path(project) / "frozen" / report["digest"]
-    folder.mkdir(parents=True, exist_ok=True)
+    project = storage.private_path(project)
+    folder = storage.private_path(project / "frozen" / report["digest"])
     value = {"digest": report["digest"], "reviewer": reviewer,
              "decision_reference": decision_reference, "recorded_at": datetime.now(timezone.utc).isoformat()}
-    for name in ("sources.json", "requirements.csv"):
-        destination = folder / name
-        if not destination.exists():
-            destination.write_bytes((Path(project) / name).read_bytes())
-    if not (folder / "freeze.json").exists():
-        write_json(folder / "freeze.json", value)
-    write_json(Path(project) / "freeze.json", read_json(folder / "freeze.json"))
+    with storage.project_guard(project):
+        if folder.exists() and not _valid_snapshot(folder, project, expected_digest):
+            raise ValueError("原冻结快照缺件或已修改，请先恢复对应版本，不覆盖历史确认")
+        if not folder.exists():
+            with storage.new_directory(folder) as stage:
+                for name in ("sources.json", "requirements.csv"):
+                    storage.write(stage / name, storage.local_path(project / name).read_bytes())
+                storage.write(stage / "freeze.json", storage.encode(value))
+                if check_project(project)["digest"] != expected_digest:
+                    raise ValueError("登记期间来源变化，未写入冻结")
+        if not _valid_snapshot(folder, project, expected_digest) or check_project(project)["digest"] != expected_digest:
+            raise ValueError("原件或快照不匹配，不能登记")
+        write_json(project / "freeze.json", read_json(folder / "freeze.json"))
     return folder
 
 

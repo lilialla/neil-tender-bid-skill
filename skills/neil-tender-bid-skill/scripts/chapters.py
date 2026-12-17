@@ -121,11 +121,17 @@ def prepare_packet(checklist, requirements, chapter_id):
 
 
 def _value_gap(fact):
-    if fact.get("status") != "confirmed" or not fact.get("source") or fact.get("value") in (None, ""):
+    if not isinstance(fact, dict):
+        return "fact_pending"
+    value, source = fact.get("value"), fact.get("source")
+    if (fact.get("status") != "confirmed" or not source or (isinstance(source, str) and not source.strip())
+            or value is None or (isinstance(value, str) and not value.strip())
+            or (isinstance(value, (list, dict)) and not value)):
         return "fact_pending"
     if fact.get("kind") == "commitment":
         approval = fact.get("approval") or {}
-        if approval.get("decision") != "approve" or not approval.get("by"):
+        if (not isinstance(approval, dict) or approval.get("decision") != "approve"
+                or not isinstance(approval.get("by"), str) or not approval["by"].strip()):
             return "unapproved_commitment"
     return None
 
@@ -138,7 +144,7 @@ def render_chapter(packet):
     """Replace explicit template slots only; gaps stay separate from the document body."""
     template = packet["chapter"].get("template")
     if not isinstance(template, str) or not template.strip():
-        raise ValueError("render_chapter requires an explicit nonempty template")
+        raise ValueError("该章节尚无文本模板。若要填写 Word 请使用 word；独立撰写时按 packet 的要求、材料和输出范围起草，不执行 render。")
     gaps, used = [], {}
 
     def replacement(match):

@@ -2,6 +2,8 @@
 """Local entry point. No network, approval, or submission."""
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 import sys
 
@@ -16,6 +18,10 @@ import review
 import doctor
 import locate
 import start
+import ledger
+import delivery
+import zipfile
+from xml.etree.ElementTree import ParseError
 
 
 def output(value, path=None):
@@ -26,10 +32,44 @@ def output(value, path=None):
         print(text, end="")
 
 
+def _assemble(args):
+    """Build both on their destination volumes before exposing the final PDF."""
+    import assembly
+    target, manifest = storage.private_path(args.out), storage.private_path(args.manifest)
+    if (manifest.exists() or target.exists() or target.is_relative_to(manifest)
+            or manifest.is_relative_to(target) or target.suffix.lower() != ".pdf"
+            or manifest.suffix.lower() != ".json"):
+        raise FileExistsError("须使用两个未占用、相互独立的 PDF 和 JSON 输出路径")
+    plan = storage.local_path(args.parts)
+    signature = sources.sha256(plan)
+    parts = sources.read_json(plan)
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("请列出装配来源和逐页选择")
+    for part in parts:
+        part["path"] = str(plan.parent / part["path"])
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    manifest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".bid-", dir=target.parent) as tmp:
+        staged = Path(tmp) / "candidate.pdf"
+        data = assembly.assemble_pdf(parts, staged)
+        data["path"] = str(target)
+        if sources.sha256(plan) != signature:
+            raise ValueError("装配选择已变，请核对工作清单")
+        with storage.project_guard(target.parent):
+            if target.exists():
+                raise FileExistsError("候选路径已占用，原件不变")
+            output(data, manifest)
+            try:
+                storage.private_path(target)
+                os.link(staged, target)
+            except OSError as error:
+                raise ValueError("PDF发布失败，清单不代表完成，请核对实际文件和输出权限") from error
+
+
 def parser():
     root = argparse.ArgumentParser(description="采购来源、九列总账、限定章节与本地文件集；不执行外部发送")
     sub = root.add_subparsers(dest="command", required=True)
-    for module in (start, desk, intake, locate, forms, workbook, review, stamps, doctor):
+    for module in (start, desk, ledger, intake, locate, forms, workbook, review, stamps, delivery, doctor):
         module.register(sub)
     init = sub.add_parser("init", help="读取本地来源，创建新的来源清单与空要求总账")
     init.add_argument("--project", type=Path, required=True)
@@ -75,7 +115,7 @@ def parser():
     derive.add_argument("--stamp-pages", required=True, help="从1起，用半角逗号分隔")
     derive.add_argument("--out-dir", type=Path, required=True)
     assess = sub.add_parser("status", help="区分检查、人工处理、签章与真实递交依据")
-    assess.add_argument("--checklist", type=Path, required=True, help="同一章节清单的files/checks/execution部分")
+    assess.add_argument("--checklist", type=Path, help="默认当前项目内的 chapters.json")
     assess.add_argument("--project", type=Path, required=True, help="当前来源与要求总账所在目录")
     assess.add_argument("--stage", choices=["draft", "signing", "submission", "submitted"], required=True)
     return root
@@ -114,21 +154,16 @@ def main(argv=None):
         elif args.command in {"assemble", "derive", "status"}:
             import assembly
             if args.command == "assemble":
-                if args.manifest.exists() or args.manifest.resolve() == args.out.resolve():
-                    raise FileExistsError("装配记录输出已存在或与PDF路径相同")
-                value = assembly.assemble_pdf(sources.read_json(args.parts), args.out)
-                output(value, args.manifest)
+                _assemble(args)
             elif args.command == "derive":
                 value = assembly.derive_stamp_parts(sources.read_json(args.master),
-                    [int(number.strip()) for number in args.stamp_pages.split(",")], args.out_dir)
+                    [int(number.strip()) for number in args.stamp_pages.split(",")], args.out_dir,
+                    base=args.master.resolve().parent)
                 output(value, args.out_dir / "page_map.json")
             else:
+                args.checklist = args.checklist or args.project / "chapters.json"
                 value = sources.read_json(args.checklist)
-                result = assembly.assess_files(value.get("files", []), value.get("checks", []),
-                    value.get("execution", {}), args.stage, source_project=args.project,
-                    context={key: value.get(key) for key in ("shared", "materials", "chapters", "global_constraints", "requirement_dispositions",
-                                                           "as_of", "rules_version", "work", "checks_spec") if key in value},
-                    checklist_dir=args.checklist.resolve().parent)
+                result = delivery.status(value, args.project, args.stage, base=args.checklist.resolve().parent)
                 output(result)
                 return 0 if result["all_checks_passed"] else 1
         else:
@@ -150,7 +185,8 @@ def main(argv=None):
                 output(changes)
                 return 1 if changes["issues"] else 0
         return 0
-    except (ValueError, OSError, KeyError, TypeError, ImportError, IndexError) as error:
+    except (ValueError, OSError, KeyError, TypeError, ImportError, IndexError, AttributeError, OverflowError,
+            zipfile.BadZipFile, ParseError) as error:
         print(json.dumps({"error": str(error), "status": "未完成；读取实际错误后修正，勿据此登记通过"}, ensure_ascii=False), file=sys.stderr)
         return 2
 
