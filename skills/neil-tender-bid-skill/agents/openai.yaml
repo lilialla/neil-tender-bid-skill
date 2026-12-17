@@ -1,4 +1,4 @@
 interface:
-  display_name: "招投标编制与核对"
-  short_description: "完整采购拆标、九列要求追溯、分章响应与局部返工、文件装配核对"
-  default_prompt: "请使用 $neil-tender-bid-skill 读取本项目采购来源，先完成要求总账并列出需要我冻结的实质事项。"
+  display_name: "投标编制与接续"
+  short_description: "接续已有分工、增量收件、原表制稿、证据与报价核对、模拟评标及用印抽页"
+  default_prompt: "请使用 $neil-tender-bid-skill 核对本项目已有成果及本次分工，先做可完成的分项，保留已确认决定并列明真正缺件。"

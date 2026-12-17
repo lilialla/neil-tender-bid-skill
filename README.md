@@ -1,12 +1,26 @@
 # neil-tender-bid-skill
 
-这是一份给 AI 助手用的本地说明，外加几个检查脚本，用来协助准备中文投标文件。当前版本 `0.1.10`。
+这是一份给 AI 助手用的本地说明，外加几个检查脚本，用来协助准备中文投标文件。当前版本 `0.2.0`。
 
 采购人发出招标文件、采购文件、询价文件或磋商文件之后，里面通常散落着很多必须满足的条件：谁有资格、要交什么证明、怎样评分、什么格式、什么期限、合同里还要承诺什么。这些话不一定集中在一页。漏掉一条、用错人、把上一版报价留在新文件里，都可能使这次响应无效。
 
 这个仓库约定助手怎么把这些条件读全、列成一张可以核对的表、再按章节写响应。人决定用哪份材料、是否作出承诺、是否盖章和递交。脚本只核对文件有没有被换掉、编号是否对得上、同一事实在各章是否一致。
 
 它不是投标网站，也不会登录采购平台、盖章或替你提交。
+
+## 已有资料从哪里接着做
+
+已有分工表或投标底稿时，先查看 [接续步骤](skills/neil-tender-bid-skill/references/desk.md)，不要重新建账。团队日常使用[一份可编辑工作簿](skills/neil-tender-bid-skill/assets/control.xlsx)，AI 另以来源覆盖、要求总账及章节清单核对。表中 43 个示例只供选用，启用前不计本案工作。新建空项目时默认移除示例。
+
+```bash
+T="skills/neil-tender-bid-skill/scripts/tender.py"
+# 新项目。已有本案分工时可加 --input 指向原工作簿，省略则建空表
+python3 -B "$T" start --folder "$NEW" --source "$PDF" --source "$FORM"
+# 已有项目或中断后重开
+python3 -B "$T" resume --project "$WORK"
+```
+
+命令中的目录变量需先设成真实位置。新项目把机器工作文件放进 `.ai_internal/投标`，用分工表和实际采用稿接续。原来的内部工作目录仍可直接使用。新建不会推定阅读、冻结、批准或递交，仍需核实控制来源并填写九列要求。
 
 ## 举一个例子
 
@@ -22,7 +36,7 @@
 
 **脚本** 是 `skills/neil-tender-bid-skill/scripts/tender.py`。它做能重复执行的核对：文件有没有被换掉、页码对不对、要求编号齐不齐、人员和期限是否一致、PDF 每一页来自哪里。它不阅读采购文件的含义，也不会从关键词自动生成要求。原文必须由助手逐段读完。
 
-历史标书只能当格式参考。不能用上一份响应倒推这次采购文件的要求。
+历史标书可提供版式线索和获准复用的证明原页。先核对新项目原文，不能用过去的响应倒推这次的要求。
 
 ## 一次准备分三步
 
@@ -56,7 +70,7 @@
 
 改一个已经写明的事实时，先找出引用了它的章节和证明，再改那些位置。两章做完，只说明这两章可用，不说明整本已经完成。
 
-Word 和演示文稿用你电脑上已有的文档工具制作。这个仓库不生成 DOCX 或 PPT。
+可从获准的历史 DOCX 直接取表，或使用本机清洁表式生成工作稿。复杂修订、真实分页和演示文稿交给本机文档工具处理。各机构私有 Word 模板不随源码上传。
 
 ### 3. 核对整套文件
 
@@ -66,7 +80,7 @@ Word 和演示文稿用你电脑上已有的文档工具制作。这个仓库不
 
 ## 安装
 
-需要 Python 3.10 或更高版本。阅读来源、填写要求表和检查章节只用 Python 标准库。合并或拆分 PDF 时还需要 `pypdf==6.12.2`，版本写在 [requirements.txt](requirements.txt)。
+需要 Python 3.10 或更高版本。工作簿和进度检查使用 Python 标准库。PDF 使用 `pypdf==6.12.2`，Word 取表和填表使用 `python-docx==1.2.0`，见 [requirements.txt](requirements.txt)。进度修改和增量归档需要 POSIX 目录锁和同目录原子发布，建议在本机执行，共享盘由指定经办人维护工作索引。
 
 把文件夹 `skills/neil-tender-bid-skill` 复制到助手读取技能的目录。Codex 的位置是：
 
@@ -123,6 +137,14 @@ python3 skills/neil-tender-bid-skill/scripts/tender.py attach-ocr \
 
 | 命令 | 什么时候用 |
 |---|---|
+| [start、resume、checkpoint、bind](skills/neil-tender-bid-skill/references/desk.md) | 新建、断点接续、保存分项以及映射人工表格和上游要求 |
+| [workbook](skills/neil-tender-bid-skill/references/workbook.md) | 接续旧分工表，增补采购要求，保留人工记录 |
+| [intake](skills/neil-tender-bid-skill/references/intake.md) | 按内容识别多批来件、同名变更、重复和补件 |
+| [locate](skills/neil-tender-bid-skill/references/locate.md) | 只查获准位置，返回原表和证明页候选 |
+| [word](skills/neil-tender-bid-skill/references/forms.md) | 复制原表或填入清洁模板，逐条列明缺口 |
+| [review](skills/neil-tender-bid-skill/references/review.md) | 数值、单位、人员和证据页交叉核对，按条件测算得分 |
+| [stamps](skills/neil-tender-bid-skill/references/stamps.md) | 核定母稿、抽页、签章清单及纸质扫描页映射 |
+| [doctor](skills/neil-tender-bid-skill/references/desk.md#中断恢复) | 本机日志时间与类型汇总，不读取对话，不持续运行 |
 | `init` | 新建项目目录，登记采购原件，建立空要求表 |
 | `attach-ocr` | 扫描件已经有 MinerU 全本识别结果时，挂到原件上 |
 | `check` | 看来源是否可读、要求表是否还能对回原文 |
@@ -161,7 +183,7 @@ python3 skills/neil-tender-bid-skill/scripts/tender.py attach-ocr \
 uv run --no-project --with-requirements requirements.txt python -m unittest discover -s tests
 ```
 
-测试只用虚构文字和运行时生成的 PDF，不使用真实投标材料。`0.1.10` 记录的结果是 81 项通过。它们证明脚本能发现换了来源、人写错、期限写错、报价轮次冲突、PDF 抽错页这类问题。助手自由写出的段落仍要人读。这组测试不能证明一份新的采购文件已经被完整读懂。
+测试使用合成内容和无业务数据的通用工作表。它们证明脚本能发现换了来源、人写错、期限写错、报价轮次冲突、PDF 抽错页这类问题。助手自由写出的段落仍要人读。这组测试不能证明一份新的采购文件已经被完整读懂。
 
 ## 许可
 

@@ -1,29 +1,32 @@
 """Assemble existing PDFs and keep exact page provenance; never sign or submit."""
 import hashlib
+from copy import copy
 import json
 from pathlib import Path
 import re
 
 from sources import sha256, check_project, read_requirements
+import storage
 
 
 def assemble_pdf(parts, destination):
     """Parts are explicit path/hash/one-based page lists. Repeated pages are allowed."""
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfWriter
+    from stamps import _pdf
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError("输出已存在，不能覆盖原件或已有候选")
     if not parts:
         raise ValueError("未指定装配来源")
-    writer, mapping, opened = PdfWriter(), [], []
+    writer, mapping, opened, links = PdfWriter(), [], [], []
     for part in parts:
         path = Path(part["path"])
         if sha256(path) != part.get("sha256"):
             raise ValueError(f"装配来源变化：{path.name}")
         try:
-            reader = PdfReader(path)
-            if reader.is_encrypted and not reader.decrypt(""):
-                raise ValueError("来源加密无法读取")
+            reader, info = _pdf(path)
+            if info["sha256"] != part["sha256"] or not info["eligible"]:
+                raise ValueError("来源变化或含电子签名、特殊权限、交互表单，需保留原文件")
             pages = part.get("pages")
             if not isinstance(pages, list) or not pages or any(type(p) is not int or p < 1 or p > len(reader.pages) for p in pages):
                 raise ValueError("必须提供有效且非空的逐页列表")
@@ -31,13 +34,25 @@ def assemble_pdf(parts, destination):
             raise ValueError(f"无法装配{path.name}：{error}") from error
         opened.append(reader)
         for page in pages:
-            writer.add_page(reader.pages[page - 1])
+            source = reader.pages[page - 1]
+            # Following a link during cloning can silently copy an unselected page.
+            annots = source.get("/Annots")
+            if annots:
+                for ref in annots.get_object():
+                    annotation = ref.get_object()
+                    if (annotation.get("/Subtype") != "/Link" or annotation.get("/AP")
+                            or annotation.get("/Contents") or annotation.get("/FS")):
+                        raise ValueError("含批注或可见标记，先核对经授权展平的工作副本")
+                links.append(len(mapping) + 1)
+                source = copy(source)
+                del source["/Annots"]
+            writer.add_page(source, excluded_keys=("/Annots", "/AA", "/B", "/Metadata", "/PieceInfo"))
             mapping.append({"output_page": len(mapping) + 1, "source_path": str(path.resolve()),
                             "source_sha256": part["sha256"], "source_page": page})
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb") as stream:
+    with storage.publish(destination) as stream:
         writer.write(stream)
-    return {"path": str(destination.resolve()), "sha256": sha256(destination),
+    return {"path": str(destination.resolve()), "sha256": sha256(destination), "links_removed_pages": links,
             "page_count": len(mapping), "page_map": mapping,
             "state": "工作稿", "visual_review": "待核"}
 
@@ -78,7 +93,7 @@ def files_digest(files):
     return hashlib.sha256(json.dumps(selected, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def assess_files(files, checks, execution, stage="draft", *, source_project=None, context=None):
+def assess_files(files, checks, execution, stage="draft", *, source_project=None, context=None, checklist_dir=None):
     """Separate check results, human handling decisions and observed execution.
 
     Evidence is supplied by the supervising operator; this is a local record,
@@ -110,6 +125,17 @@ def assess_files(files, checks, execution, stage="draft", *, source_project=None
                              "evidence": finding.get("basis") or finding.get("detail") or finding.get("requirement_id"),
                              "requirement_id": finding.get("requirement_id")})
     live_materials = {}
+    if context and context.get("work"):
+        from desk import drift
+        work = context["work"]
+        for change in drift(checklist_dir or source_project or Path.cwd(), work):
+            findings.append({"gate": "G5", "item": change["id"], "result": "阻断",
+                             "evidence": change["path"] + " " + change["reason"]})
+        for issue in work.get("control", {}).get("pending", []):
+            findings.append({"gate": "G3", "item": "控制表映射", "result": "待核", "evidence": issue})
+        for key, unit in work.get("units", {}).items():
+            if unit.get("issue"):
+                findings.append({"gate": "G3", "item": key, "result": "待核", "evidence": unit["issue"]})
     if context:
         selected = {identifier for chapter in context.get("chapters", []) for identifier in chapter.get("material_ids", [])}
         chapter_ids = {chapter["id"] for chapter in context.get("chapters", [])}

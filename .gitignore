@@ -41,6 +41,7 @@ logs/
 *.docx
 *.doc
 *.xlsx
+!skills/neil-tender-bid-skill/assets/control.xlsx
 *.xls
 *.pptx
 *.ppt

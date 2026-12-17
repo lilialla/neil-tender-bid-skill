@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Small local command line for the private tender skill."""
+"""Local entry point. No network, approval, or submission."""
 import argparse
 import json
 from pathlib import Path
 import sys
 
 import sources
+import desk
+import intake
+import storage
+import forms
+import workbook
+import stamps
+import review
+import doctor
+import locate
+import start
 
 
 def output(value, path=None):
     text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
     if path:
-        destination = Path(path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("x", encoding="utf-8") as file:
-            file.write(text)
+        storage.write(path, text.encode("utf-8"))
     else:
         print(text, end="")
 
@@ -22,6 +29,8 @@ def output(value, path=None):
 def parser():
     root = argparse.ArgumentParser(description="采购来源、九列总账、限定章节与本地文件集；不执行外部发送")
     sub = root.add_subparsers(dest="command", required=True)
+    for module in (start, desk, intake, locate, forms, workbook, review, stamps, doctor):
+        module.register(sub)
     init = sub.add_parser("init", help="读取本地来源，创建新的来源清单与空要求总账")
     init.add_argument("--project", type=Path, required=True)
     init.add_argument("--source", type=Path, action="append", required=True)
@@ -75,6 +84,12 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if getattr(args, "project", None) is not None and args.command != "init":
+            args.project = start.resolve(args.project)
+        if hasattr(args, "handler"):
+            value = args.handler(args)
+            output(value)
+            return 1 if value.get("status") in {"partial", "failed"} or value.get("issues") else 0
         if args.command == "init":
             inventory = sources.initialize(args.project, args.source)
             output({"project": str(args.project.resolve()), "sources": len(inventory["sources"]),
@@ -82,7 +97,7 @@ def main(argv=None):
         elif args.command == "attach-ocr":
             inventory = sources.attach_ocr(args.project, args.source, args.input, args.result)
             record = next(record for record in inventory["sources"]
-                          if Path(record["path"]).resolve() == args.source.resolve())
+                          if sources.source_path(args.project, record).resolve() == args.source.resolve())
             output({"source": record["name"], "pages": len(record["pages"]),
                     "status": "已关联OCR工作文字；各页待原页核对，未确认读取或冻结"})
         elif args.command == "check":
@@ -112,7 +127,8 @@ def main(argv=None):
                 result = assembly.assess_files(value.get("files", []), value.get("checks", []),
                     value.get("execution", {}), args.stage, source_project=args.project,
                     context={key: value.get(key) for key in ("shared", "materials", "chapters", "global_constraints", "requirement_dispositions",
-                                                           "as_of", "rules_version") if key in value})
+                                                           "as_of", "rules_version", "work", "checks_spec") if key in value},
+                    checklist_dir=args.checklist.resolve().parent)
                 output(result)
                 return 0 if result["all_checks_passed"] else 1
         else:
@@ -129,10 +145,12 @@ def main(argv=None):
                 output(value)
                 return 1 if value else 0
             elif args.command == "impact":
-                output(chapters.impact(sources.read_json(args.before_checklist), sources.read_json(args.after_checklist),
-                    chapters.read_requirements(args.before_requirements), chapters.read_requirements(args.after_requirements)))
+                changes = chapters.impact(sources.read_json(args.before_checklist), sources.read_json(args.after_checklist),
+                    chapters.read_requirements(args.before_requirements), chapters.read_requirements(args.after_requirements))
+                output(changes)
+                return 1 if changes["issues"] else 0
         return 0
-    except (ValueError, OSError, KeyError, TypeError, ImportError) as error:
+    except (ValueError, OSError, KeyError, TypeError, ImportError, IndexError) as error:
         print(json.dumps({"error": str(error), "status": "未完成；读取实际错误后修正，勿据此登记通过"}, ensure_ascii=False), file=sys.stderr)
         return 2
 

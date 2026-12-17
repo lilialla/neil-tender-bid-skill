@@ -11,6 +11,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import zipfile
+from xml.etree import ElementTree as ET
 
 COLUMNS = ["requirement_id", "source_locations", "source_text", "requirement",
            "type_and_consequence", "satisfaction_condition", "required_response_or_proof",
@@ -29,6 +31,12 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def source_path(project, record):
+    """Retain legacy absolute paths; portable sources resolve from the internal working folder."""
+    path = Path(record["path"])
+    return path if path.is_absolute() else Path(project) / path
+
+
 def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -39,6 +47,41 @@ def pdf_texts(path: Path) -> list[str]:
     if reader.is_encrypted and not reader.decrypt(""):
         raise ValueError("PDF加密，无法读取")
     return [page.extract_text(extraction_mode="layout") or "" for page in reader.pages]
+
+
+def word_texts(path: Path) -> list[str]:
+    """One logical unit per file. No fabricated Word page numbers or acceptance of revisions."""
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    lines = []
+    with zipfile.ZipFile(path) as package:
+        names = package.namelist()
+        if len(set(names)) != len(names) or "word/document.xml" not in names:
+            raise ValueError("Word来源缺少正文或包含重复部件")
+        parts = ["word/document.xml"] + sorted(n for n in names if re.fullmatch(
+            r"word/(?:header\d+|footer\d+|footnotes|endnotes|comments)\.xml", n))
+        if sum(package.getinfo(n).file_size for n in parts) > 64 * 1024 * 1024:
+            raise ValueError("Word文字部件过大，须分开核对")
+        for name in parts:
+            data = package.read(name)
+            if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+                raise ValueError("请改用受信的Word转换件")
+            root = ET.fromstring(data)
+            if name == "word/document.xml" and root.find(w + "body") is None:
+                raise ValueError("Word来源缺少有效正文")
+            for idx, paragraph in enumerate(root.iter(w + "p"), 1):
+                text = "".join((e.text or "") if e.tag == w + "t" else
+                               "\t" if e.tag == w + "tab" else
+                               " " if e.tag in (w + "br", w + "cr") else ""
+                               for e in paragraph.iter())
+                if text.strip():
+                    lines.append(f"[{name[5:-4]} P{idx}] {text}")
+            if any(e.tag in {w + k for k in ("ins", "del", "moveFrom", "moveTo", "altChunk",
+                                             "drawing", "pict", "object", "fldSimple", "fldChar")}
+                   for e in root.iter()):
+                lines.append(f"[{name[5:-4]} 含图片、域、修订或嵌入内容，须回看原件]")
+    if not any(line.startswith("[document P") for line in lines):
+        raise ValueError("未读到Word正文，须核原件或转换件")
+    return ["\n".join(lines)]
 
 
 def read_json(path: Path) -> dict:
@@ -102,11 +145,15 @@ def inspect_file(path: Path) -> dict:
         if path.suffix.lower() == ".pdf":
             texts = pdf_texts(path)
             method = "native_pdf_layout_text"
+        elif path.suffix.lower() == ".docx":
+            texts = word_texts(path)
+            method = "word_logical_blocks"
+            record["locator"] = "整份Word为逻辑单元1。按部件、段落或表格定位，非物理页。"
         elif path.suffix.lower() in {".txt", ".md"}:
             texts = path.read_text(encoding="utf-8-sig").split("\f")
             method = "provided_text"
         else:
-            raise ValueError("此入口只直接读取PDF原生文本或UTF-8分页文本；其他格式先用既有文档工具")
+            raise ValueError("支持PDF、DOCX及UTF-8分页文本；其他格式先用既有文档工具")
         if not texts:
             raise ValueError("来源没有页面")
         for number, text in enumerate(texts, 1):
@@ -264,7 +311,7 @@ def attach_ocr(project: Path, source: Path, input_pdf: Path, result: Path) -> di
     if source.suffix.lower() != ".pdf" or input_pdf.suffix.lower() != ".pdf":
         raise ValueError("OCR接入首版仅支持同一原PDF全本1:1页映射")
     matches = [record for record in inventory.get("sources", [])
-               if Path(record.get("path", "")).resolve() == source]
+               if source_path(project, record).resolve() == source]
     if len(matches) != 1:
         raise ValueError("须指定清单中唯一已登记的采购原PDF准确路径")
     record = matches[0]
@@ -343,7 +390,7 @@ def check_project(project: Path) -> dict:
         lookup[name] = record
         relevant = record.get("required") is True and record.get("role") == "procurement"
         try:
-            current = sha256(Path(record["path"]))
+            current = sha256(source_path(project, record))
         except (OSError, KeyError):
             current = "missing"
         live[name] = current
@@ -357,14 +404,20 @@ def check_project(project: Path) -> dict:
             continue
         pages = record.get("pages", [])
         native_texts = None
+        native_method = None
         if current == record.get("sha256"):
             try:
-                actual = Path(record["path"])
+                actual = source_path(project, record)
                 if actual.suffix.lower() == ".pdf":
                     native_texts = pdf_texts(actual)
-                    actual_count = len(native_texts)
+                    native_method = "native_pdf_layout_text"
+                elif actual.suffix.lower() == ".docx":
+                    native_texts = word_texts(actual)
+                    native_method = "word_logical_blocks"
                 else:
-                    actual_count = len(actual.read_text(encoding="utf-8-sig").split("\f"))
+                    native_texts = actual.read_text(encoding="utf-8-sig").split("\f")
+                    native_method = "provided_text"
+                actual_count = len(native_texts)
                 if actual_count != len(pages):
                     issue("G1", name, "阻断", "来源清单页数与原文件不符")
             except Exception as error:
@@ -390,7 +443,8 @@ def check_project(project: Path) -> dict:
             except (OSError, ValueError, TypeError, KeyError) as error:
                 issue("G1", name, "阻断", f"OCR来源核验失败：{error}")
         for page in pages:
-            place = f"{name} PDF第{page['number']}页"
+            place = (f"{name} Word逻辑单元{page['number']}" if name.lower().endswith(".docx")
+                     else f"{name} 第{page['number']}页")
             native_raw = page.get("text", "")
             if not isinstance(native_raw, str):
                 issue("G1", place, "阻断", "原生文字须为字符串")
@@ -399,8 +453,8 @@ def check_project(project: Path) -> dict:
                 issue("G1", place, "阻断", "工作文字被改动，须重新核对原件并更新文字来源记录")
             page_number = page["number"]
             if (native_texts is not None and type(page_number) is int and 1 <= page_number <= len(native_texts)
-                    and (native_raw != native_texts[page_number - 1] or page.get("method") != "native_pdf_layout_text")):
-                issue("G1", place, "阻断", "登记的原生文字或提取方式与原PDF不符；不得用OCR覆盖原生文字")
+                    and (native_raw != native_texts[page_number - 1] or page.get("method") != native_method)):
+                issue("G1", place, "阻断", "登记的原生文字或提取方式与原件不符；不得用OCR覆盖原生文字")
             try:
                 raw = page_working_text(page)
             except ValueError as error:

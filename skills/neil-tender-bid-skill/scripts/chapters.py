@@ -170,14 +170,21 @@ def impact(before_checklist, after_checklist, before_requirements, after_require
         result["issues"].append(str(error))
         result["uncertain"] = ["*"]
         return result
-    mapped = set()
+    mapped, seen_shared, seen_materials = set(), set(), set()
+
+    def remember(packet):
+        deps = packet["dependencies"]
+        mapped.update(deps["requirement_ids"])
+        seen_shared.update(deps["shared_keys"])
+        seen_materials.update(deps["material_ids"])
+
     for identifier in dict.fromkeys([*before, *after]):
         if identifier not in before or identifier not in after:
             try:
                 source, rows = ((after_checklist, after_requirements) if identifier in after
                                 else (before_checklist, before_requirements))
                 packet = prepare_packet(source, rows, identifier)
-                mapped.update(packet["dependencies"]["requirement_ids"])
+                remember(packet)
                 result["affected"].append(identifier)
             except (ValueError, TypeError, KeyError, AttributeError) as error:
                 result["uncertain"].append(identifier)
@@ -186,8 +193,8 @@ def impact(before_checklist, after_checklist, before_requirements, after_require
         try:
             old = prepare_packet(before_checklist, before_requirements, identifier)
             new = prepare_packet(after_checklist, after_requirements, identifier)
-            mapped.update(old["dependencies"]["requirement_ids"])
-            mapped.update(new["dependencies"]["requirement_ids"])
+            remember(old)
+            remember(new)
             category = "unchanged" if old["input_fingerprint"] == new["input_fingerprint"] else "affected"
             result[category].append(identifier)
         except (ValueError, TypeError, KeyError, AttributeError) as error:
@@ -197,8 +204,21 @@ def impact(before_checklist, after_checklist, before_requirements, after_require
                   if old_ledger.get(identifier) != new_ledger.get(identifier) and identifier not in mapped]
     if unresolved:
         result["issues"].append("unmapped changed requirements: " + ", ".join(unresolved))
+    # A changed fact without a consumer is a missing link, not proof of no impact.
+    for name, used in (("shared", seen_shared), ("materials", seen_materials)):
+        old, new = before_checklist.get(name, {}), after_checklist.get(name, {})
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            result["issues"].append("invalid mapping: " + name)
+            continue
+        unlinked = sorted(k for k in (old.keys() | new.keys()) - used
+                          if k not in old or k not in new or old[k] != new[k])
+        if unlinked:
+            result["issues"].append("unmapped changed " + name + ": " + ", ".join(unlinked))
+    if result["issues"]:
         result["uncertain"].extend(result["unchanged"])
         result["unchanged"] = []
+        if not before and not after:
+            result["uncertain"].append("*")
     return result
 
 
